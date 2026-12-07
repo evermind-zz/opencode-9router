@@ -130,6 +130,14 @@ const replayProviderTransforms = () => {
 };
 
 const eventSubscribers = [];
+const emitEvent = (event) => {
+  for (const listener of eventSubscribers) {
+    // Deliver asynchronously like the real host's event stream, so a runaway
+    // refresh loop cannot starve timers and hang the test instead of failing.
+    setTimeout(() => listener(event), 0);
+  }
+};
+let modelReloads = 0;
 const context = {
   options: { cache: false },
   provider: {
@@ -141,6 +149,9 @@ const context = {
     },
     reload: async () => {
       replayProviderTransforms();
+      // The real host emits provider.updated for reloads; feed it back to the
+      // subscribers so a self-triggering refresh loop is observable here.
+      emitEvent({ type: "provider.updated" });
     },
   },
   model: {
@@ -150,15 +161,44 @@ const context = {
       return { dispose: () => undefined };
     },
     reload: async () => {
+      modelReloads += 1;
       replayModelTransforms();
+      emitEvent({ type: "provider.updated" });
     },
   },
   event: {
     subscribe: ({ signal } = {}) => ({
       async *[Symbol.asyncIterator]() {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        if (!signal?.aborted) {
-          yield { type: "provider.updated" };
+        const queue = [];
+        let wake;
+        const listener = (event) => {
+          queue.push(event);
+          wake?.();
+        };
+        eventSubscribers.push(listener);
+        const aborted = new Promise((resolve) => {
+          signal?.addEventListener("abort", resolve, { once: true });
+        });
+        try {
+          while (!signal?.aborted) {
+            if (queue.length === 0) {
+              await Promise.race([
+                new Promise((resolve) => {
+                  wake = resolve;
+                }),
+                aborted,
+              ]);
+              wake = undefined;
+            }
+            while (queue.length > 0 && !signal?.aborted) {
+              yield queue.shift();
+            }
+          }
+        } finally {
+          const index = eventSubscribers.indexOf(listener);
+          if (index >= 0) {
+            eventSubscribers.splice(index, 1);
+          }
         }
       },
     }),
@@ -222,6 +262,20 @@ try {
     2,
     "late config provider should receive discovered models",
   );
+
+  // Reloads emit provider.updated just like the real host. A refresh must not
+  // treat its own events as external work and re-trigger itself forever.
+  // Wait past the 1.5s config-provider retry but before the 5s one, then check
+  // that the refresh loop has settled instead of spinning.
+  await delay(2000);
+  const modelReloadsBefore = modelReloads;
+  await delay(300);
+  assert.equal(
+    modelReloads,
+    modelReloadsBefore,
+    "self-emitted provider.updated events must not re-trigger refreshes",
+  );
+
   await cleanup();
   console.log("V2 late config-provider lifecycle checks passed");
 } finally {
