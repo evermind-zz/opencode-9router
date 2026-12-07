@@ -247,6 +247,12 @@ export const nineRouterV2: Plugin.Plugin = Plugin.define({
     let refreshRunning = false;
     let refreshPending = false;
     let refreshTask: Promise<void> | undefined;
+    // Reloads emit provider.updated/model.updated events. Ignore those
+    // self-caused events while reloading and briefly afterwards, otherwise
+    // every refresh re-triggers the event handler (endless feedback loop).
+    let reloading = false;
+    let ignoreEventsUntil = 0;
+    const SELF_EVENT_GRACE_MS = 2000;
     /** Discover and map models for the given resolved targets. */
     const discoverTargets = async (
       resolvedTargets: readonly ProviderTarget[],
@@ -313,10 +319,16 @@ export const nineRouterV2: Plugin.Plugin = Plugin.define({
         providerFingerprint(source.providers) !== providerFingerprint(nextProviders);
 
       source.providers = nextProviders;
-      if (providerSetChanged) {
-        await ctx.provider.reload();
+      reloading = true;
+      try {
+        if (providerSetChanged) {
+          await ctx.provider.reload();
+        }
+        await ctx.model.reload();
+      } finally {
+        reloading = false;
+        ignoreEventsUntil = Date.now() + SELF_EVENT_GRACE_MS;
       }
-      await ctx.model.reload();
     };
 
     /** Coalesce refresh requests so only one discovery runs at a time. */
@@ -388,7 +400,11 @@ export const nineRouterV2: Plugin.Plugin = Plugin.define({
     const eventTask = (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: eventAbort.signal })) {
-          if (event.type === "provider.updated") {
+          if (
+            event.type === "provider.updated" &&
+            !reloading &&
+            Date.now() >= ignoreEventsUntil
+          ) {
             scheduleRefresh();
           }
         }
